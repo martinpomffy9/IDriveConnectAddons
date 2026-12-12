@@ -10,7 +10,7 @@ object FrameStats {
     private const val WINDOW = 20
 
     /** Bumped with every build, so the running version is never in doubt */
-    const val TUNING_VERSION = "v4"
+    const val TUNING_VERSION = "v5"
 
 
     private val compressTimes = ArrayDeque<Long>()

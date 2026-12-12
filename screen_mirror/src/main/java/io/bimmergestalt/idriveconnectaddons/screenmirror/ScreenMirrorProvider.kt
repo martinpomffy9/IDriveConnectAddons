@@ -69,6 +69,8 @@ class ScreenMirrorProvider(val carHandler: Handler) {
 
     /** Reused objects, to keep the garbage collector out of the frame loop */
     private var captureBmp: Bitmap? = null
+    /** Whether captureBmp holds a frame that has not been sent yet */
+    private var haveCapture = false
     private var outputBmp: Bitmap? = null
     private var outputCanvas: Canvas? = null
     private var smallBmp: Bitmap? = null
@@ -257,7 +259,7 @@ class ScreenMirrorProvider(val carHandler: Handler) {
         // one frame is already compressed and waiting its turn, no point preparing a
         // third, but the queue still has to be drained or the display stops producing
         if (pendingFrame != null) {
-            imageReader?.acquireLatestImage()?.close()
+            keepLatestImage()
             return
         }
 
@@ -265,10 +267,11 @@ class ScreenMirrorProvider(val carHandler: Handler) {
         if (minFrameTime > 0) {
             val frameDelay = minFrameTime - (System.currentTimeMillis() - lastFrameTime)
             if (frameDelay > 0) {
-                // Drop the waiting frame instead of leaving it in the queue.
-                // The reader only holds two, and a full queue stops the virtual
-                // display from producing anything at all.
-                imageReader?.acquireLatestImage()?.close()
+                // Take the waiting frame out of the queue, but hold on to its
+                // pixels. The reader only holds two images and a full queue stops
+                // the virtual display, yet simply dropping it meant the deadline
+                // arrived to an empty queue and then waited for the next redraw.
+                keepLatestImage()
                 schedulePoll(frameDelay)
                 return
             }
@@ -281,16 +284,16 @@ class ScreenMirrorProvider(val carHandler: Handler) {
         }
         publishGeometry(geometry)
 
-        val image = imageReader?.acquireLatestImage() ?: return
+        keepLatestImage()
+        if (!haveCapture) return        // nothing has been drawn yet
+
         lastFrameTime = System.currentTimeMillis()
         val compressStart = System.nanoTime()
         val jpegData = try {
-            buildFrame(image, geometry)
+            encodeFrame(geometry)
         } catch (e: Exception) {
             Log.w(TAG, "Failed to prepare frame", e)
             null
-        } finally {
-            image.close()
         }
         if (jpegData == null) return
         val compressMs = (System.nanoTime() - compressStart) / 1000000
@@ -356,22 +359,41 @@ class ScreenMirrorProvider(val carHandler: Handler) {
      * Copies the captured frame, applies the crop and the detail setting,
      * and compresses the result to JPEG.
      */
-    private fun buildFrame(image: Image, geometry: MirrorGeometry): ByteArray {
-        val planes = image.planes
-        val buffer = planes[0].buffer
-        val padding = planes[0].rowStride - planes[0].pixelStride * image.width
-        val paddedWidth = image.width + padding / planes[0].pixelStride
+    /**
+     * Copies the newest available capture, if there is one, and keeps it.
+     * A frame held back by the frame rate cap is still worth keeping: when the
+     * cap finally lets one through, the car gets this one rather than waiting
+     * for the phone to redraw something.
+     */
+    private fun keepLatestImage() {
+        val image = imageReader?.acquireLatestImage() ?: return
+        try {
+            val planes = image.planes
+            val buffer = planes[0].buffer
+            val padding = planes[0].rowStride - planes[0].pixelStride * image.width
+            val paddedWidth = image.width + padding / planes[0].pixelStride
 
-        val existingCapture = captureBmp
-        val capture: Bitmap = if (existingCapture != null &&
-            existingCapture.width == paddedWidth && existingCapture.height == image.height) {
-            existingCapture
-        } else {
-            Bitmap.createBitmap(paddedWidth, image.height, getBitmapConfig(image.format)).also {
-                captureBmp = it
+            val existingCapture = captureBmp
+            val capture: Bitmap = if (existingCapture != null &&
+                existingCapture.width == paddedWidth && existingCapture.height == image.height) {
+                existingCapture
+            } else {
+                Bitmap.createBitmap(paddedWidth, image.height, getBitmapConfig(image.format)).also {
+                    captureBmp = it
+                }
             }
+            capture.copyPixelsFromBuffer(buffer)
+            haveCapture = true
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to copy the captured frame", e)
+        } finally {
+            image.close()
         }
-        capture.copyPixelsFromBuffer(buffer)
+    }
+
+    /** Crops, scales and compresses whatever was captured last */
+    private fun encodeFrame(geometry: MirrorGeometry): ByteArray? {
+        val capture = captureBmp ?: return null
 
         val outputConfig = if (MirrorSettings.lowColorDepth) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
         val existingOutput = outputBmp
@@ -423,6 +445,7 @@ class ScreenMirrorProvider(val carHandler: Handler) {
 
     private fun releaseBitmaps() {
         captureBmp = null
+        haveCapture = false
         outputBmp = null
         outputCanvas = null
         smallBmp = null
