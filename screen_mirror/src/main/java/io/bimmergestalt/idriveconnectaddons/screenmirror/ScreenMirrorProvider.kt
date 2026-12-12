@@ -78,6 +78,8 @@ class ScreenMirrorProvider(val carHandler: Handler) {
     private val crc = CRC32()
 
     private var lastFrameTime = 0L
+    /** When the capture loop is next due to wake, so a later wakeup cannot delay it */
+    private var nextPollAt = Long.MAX_VALUE
     private var lastChecksum = 0L
     private var activeGeometry: MirrorGeometry? = null
     private val inFlight = AtomicBoolean(false)
@@ -124,6 +126,7 @@ class ScreenMirrorProvider(val carHandler: Handler) {
         workerHandler.post {
             display?.surface = null
             workerHandler.removeCallbacks(poll)
+            nextPollAt = Long.MAX_VALUE
             pendingFrame = null
             inFlight.set(false)
             state.postValue(if (projection == null) MirroringState.NOT_ALLOWED else MirroringState.WAITING)
@@ -134,6 +137,7 @@ class ScreenMirrorProvider(val carHandler: Handler) {
         workerHandler.post {
             display?.surface = null
             workerHandler.removeCallbacks(poll)
+            nextPollAt = Long.MAX_VALUE
             pendingFrame = null
             inFlight.set(false)
             imageReader?.close()
@@ -148,16 +152,29 @@ class ScreenMirrorProvider(val carHandler: Handler) {
     }
 
     private val poll = Runnable {
+        nextPollAt = Long.MAX_VALUE
         prepareCapture()
         fetchImage()
         schedulePoll(WATCHDOG_DELAY)
     }
 
+    /**
+     * Wakes the capture loop after the given delay.
+     *
+     * A later wakeup never replaces one that is already due sooner: the frame
+     * rate cap asks for a precise moment, and the watchdog that follows it in
+     * the loop would otherwise push that moment out to its own, longer delay.
+     */
     private fun schedulePoll(time: Long = WATCHDOG_DELAY) {
-        if (callback != null) {
-            workerHandler.removeCallbacks(poll)
-            workerHandler.postDelayed(poll, time)
+        if (callback == null) return
+        val now = System.currentTimeMillis()
+        val due = now + time
+        if (nextPollAt in (now + 1)..due) {
+            return      // an earlier wakeup is already on its way
         }
+        workerHandler.removeCallbacks(poll)
+        nextPollAt = due
+        workerHandler.postDelayed(poll, time)
     }
 
     private val imageListener = ImageReader.OnImageAvailableListener {
