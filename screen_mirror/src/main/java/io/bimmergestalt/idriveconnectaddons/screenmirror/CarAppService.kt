@@ -1,7 +1,6 @@
 package io.bimmergestalt.idriveconnectaddons.screenmirror
 
 import android.app.Service
-import android.app.UiModeManager
 import android.content.Intent
 import android.os.IBinder
 import android.util.Log
@@ -18,6 +17,7 @@ class CarAppService: Service() {
 
     override fun onCreate() {
         super.onCreate()
+        MirrorSettings.init(applicationContext)
         SecurityAccess.getInstance(applicationContext).connect()
     }
 
@@ -63,21 +63,18 @@ class CarAppService: Service() {
             thread?.isAlive != true) {
 
             L.loadResources(applicationContext)
+            MirrorSettings.init(applicationContext)
+            FrameStats.reset()
             thread = CarThread("ScreenMirroring") {
                 Log.i(TAG, "CarThread is ready, starting CarApp")
                 val carCapabilities = CarCapabilities(applicationContext)
                 val screenMirrorProvider = ScreenMirrorProvider(thread?.handler!!)
-                if (iDriveConnectionStatus.port == 4007) {
-                    // running over bluetooth, decimate image quality
-                    screenMirrorProvider.jpgQuality = 30
-                }
                 app = CarApp(
                     iDriveConnectionStatus,
                     securityAccess,
                     CarAppAssetResources(applicationContext, "smartthings"),
                     AndroidResources(applicationContext),
                     carCapabilities,
-                    applicationContext.getSystemService(UiModeManager::class.java),
                     screenMirrorProvider
                 ) {
                     // start up the notification when we enter the app

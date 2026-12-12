@@ -1,15 +1,13 @@
 package io.bimmergestalt.idriveconnectaddons.screenmirror.carapp
 
-import android.app.UiModeManager
-import android.content.res.Configuration
 import android.util.Log
 import de.bmw.idrive.BMWRemoting
 import de.bmw.idrive.BMWRemotingServer
 import de.bmw.idrive.BaseBMWRemotingClient
 import io.bimmergestalt.idriveconnectaddons.lib.CarCapabilities
 import io.bimmergestalt.idriveconnectaddons.screenmirror.*
+import io.bimmergestalt.idriveconnectaddons.screenmirror.MirrorSettings
 import io.bimmergestalt.idriveconnectaddons.screenmirror.carapp.views.ImageState
-import io.bimmergestalt.idriveconnectkit.CDS
 import io.bimmergestalt.idriveconnectkit.IDriveConnection
 import io.bimmergestalt.idriveconnectkit.RHMIDimensions
 import io.bimmergestalt.idriveconnectkit.RHMIUtils.rhmi_setResourceCached
@@ -18,12 +16,10 @@ import io.bimmergestalt.idriveconnectkit.android.IDriveConnectionStatus
 import io.bimmergestalt.idriveconnectkit.android.security.SecurityAccess
 import io.bimmergestalt.idriveconnectkit.rhmi.*
 import io.bimmergestalt.idriveconnectkit.rhmi.deserialization.loadFromXML
-import org.json.JSONException
-import org.json.JSONObject
 
 class CarApp(val iDriveConnectionStatus: IDriveConnectionStatus, securityAccess: SecurityAccess,
              val carAppResources: CarAppResources, val androidResources: AndroidResources, val carCapabilities: CarCapabilities,
-             val uiModeManager: UiModeManager, val screenMirrorProvider: ScreenMirrorProvider,
+             val screenMirrorProvider: ScreenMirrorProvider,
              val onEntry: () -> Unit) {
     private val carConnection: BMWRemotingServer
     private val rhmiDimensions: RHMIDimensions
@@ -49,15 +45,26 @@ class CarApp(val iDriveConnectionStatus: IDriveConnectionStatus, securityAccess:
         }
         rhmiDimensions = RHMIDimensions.create(capabilities)
         screenMirrorProvider.setSize(rhmiDimensions.visibleWidth, rhmiDimensions.visibleHeight)
-
+        // the car's own numbers are the starting point for the sliders
+        MirrorSettings.seedDefaults(
+            rhmiDimensions.visibleWidth, rhmiDimensions.visibleHeight,
+            -rhmiDimensions.paddingLeft, -rhmiDimensions.paddingTop
+        )
         createAmApp()
 
-        createCdsSubscription()
-
         carApp = createRhmiApp()
-        stateImage = ImageState(carApp.states.values.first {ImageState.fits(it)}, screenMirrorProvider, rhmiDimensions)
+        stateImage = ImageState(carApp.states.values.first {ImageState.fits(it)}, screenMirrorProvider)
 
         initWidgets()
+
+        screenMirrorProvider.geometryCallback = { geometry ->
+            try {
+                stateImage.applyGeometry(geometry)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to apply new geometry", e)
+            }
+        }
+
         Log.i(TAG, "CarApp running")
     }
 
@@ -112,7 +119,7 @@ class CarApp(val iDriveConnectionStatus: IDriveConnectionStatus, securityAccess:
                 carConnection.rhmi_dispose(etchApp.rhmiHandle)
                 // recreate
                 carApp = createRhmiApp()
-                stateImage = ImageState(carApp.states.values.first {ImageState.fits(it)}, screenMirrorProvider, rhmiDimensions)
+                stateImage = ImageState(carApp.states.values.first {ImageState.fits(it)}, screenMirrorProvider)
                 initWidgets()
             }
         }
@@ -126,11 +133,6 @@ class CarApp(val iDriveConnectionStatus: IDriveConnectionStatus, securityAccess:
             }
         }
         stateImage.initWidgets()
-    }
-
-    fun createCdsSubscription() {
-        val cdsHandle = carConnection.cds_create()
-        carConnection.cds_addPropertyChangedEventHandler(cdsHandle, CDS.DRIVING.SPEEDACTUAL.propertyName, CDS.DRIVING.SPEEDACTUAL.ident.toString(), 2000)
     }
 
     fun onDestroy() {
@@ -180,24 +182,5 @@ class CarApp(val iDriveConnectionStatus: IDriveConnectionStatus, securityAccess:
                 Log.e(TAG, "Received exception while handling rhmi_onHmiEvent", e)
             }
         }
-
-        override fun cds_onPropertyChangedEvent(handle: Int?, ident: String?, propertyName: String?, propertyValue: String?) {
-            if (propertyName == "driving.speedActual") {
-                val data = try {
-                    JSONObject(propertyValue ?: "{}")
-                } catch (e: JSONException) {
-                    JSONObject()
-                }
-                val speed = data.optDouble("speedActual", 0.0)
-                val moving = speed > 0
-                val carMode = uiModeManager.currentModeType == Configuration.UI_MODE_TYPE_CAR
-                if (moving && !carMode) {
-                    screenMirrorProvider.minFrameTime = 1000
-                } else {
-                    screenMirrorProvider.minFrameTime = 0
-                }
-            }
-        }
     }
-
 }

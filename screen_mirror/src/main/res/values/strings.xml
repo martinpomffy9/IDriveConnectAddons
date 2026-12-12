@@ -16,6 +16,19 @@
     <string name="lbl_status">Status:</string>
     <string name="lbl_grant">Grant</string>
 
+    <string name="lbl_stats">Live measurements</string>
+    <string name="lbl_tuning_help">Every slider applies to the next frame, so the picture can be lined up while the car is running. Canvas is the virtual screen the phone mirrors into; crop trims both opposite edges before sending; detail shrinks and restretches the frame to make the JPEG smaller without changing its size.</string>
+    <string name="lbl_canvas_width">Canvas width</string>
+    <string name="lbl_canvas_height">Canvas height</string>
+    <string name="lbl_offset_x">Position X</string>
+    <string name="lbl_offset_y">Position Y</string>
+    <string name="lbl_crop_h">Crop left and right</string>
+    <string name="lbl_crop_v">Crop top and bottom</string>
+    <string name="lbl_detail">Detail</string>
+    <string name="lbl_quality">JPEG quality</string>
+    <string name="lbl_max_fps">Max FPS (0 = unlimited)</string>
+    <string name="btn_reset_tuning">Reset to car defaults</string>
+
     <!-- Car Strings -->
     <string name="MIRRORING_TITLE">Screen Mirroring</string>
     <string name="PERMISSION_PROMPT">Please open the phone app to grant screen recording permission</string>
