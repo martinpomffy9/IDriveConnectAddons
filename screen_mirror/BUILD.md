@@ -1,0 +1,1 @@
+ladiaca verzia
