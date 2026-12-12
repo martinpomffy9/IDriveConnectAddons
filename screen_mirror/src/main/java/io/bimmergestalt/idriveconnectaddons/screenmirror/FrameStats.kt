@@ -9,6 +9,10 @@ import androidx.lifecycle.MutableLiveData
 object FrameStats {
     private const val WINDOW = 20
 
+    /** Bumped with every build, so the running version is never in doubt */
+    const val TUNING_VERSION = "v4"
+
+
     private val compressTimes = ArrayDeque<Long>()
     private val sendTimes = ArrayDeque<Long>()
     private val frameSizes = ArrayDeque<Long>()
@@ -52,7 +56,7 @@ object FrameStats {
     fun reportGeometry(canvasWidth: Int, canvasHeight: Int, outputWidth: Int, outputHeight: Int, detail: Int) {
         val cropped = canvasWidth != outputWidth || canvasHeight != outputHeight
         val text = StringBuilder()
-        text.append("canvas ${canvasWidth}x${canvasHeight}")
+        text.append("$TUNING_VERSION   canvas ${canvasWidth}x${canvasHeight}")
         if (cropped) {
             text.append("  ->  sent ${outputWidth}x${outputHeight}")
         }
