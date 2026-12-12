@@ -53,6 +53,9 @@ class ScreenMirrorProvider(val carHandler: Handler) {
 
         /** The current state to display in the phone UI */
         var state = MutableLiveData(MirroringState.NOT_ALLOWED)
+
+        /** How long to wait before checking on a pipeline that went quiet */
+        const val WATCHDOG_DELAY = 200L
     }
 
     /** The geometry the car reported, used until the sliders say otherwise */
@@ -78,6 +81,9 @@ class ScreenMirrorProvider(val carHandler: Handler) {
     private var lastChecksum = 0L
     private var activeGeometry: MirrorGeometry? = null
     private val inFlight = AtomicBoolean(false)
+    /** A frame that is compressed and waiting for the car to free up */
+    private var pendingFrame: ByteArray? = null
+    private var pendingCompressMs = 0L
 
     /** Set while the car app is visible, ready to display images */
     var callback: ((ByteArray) -> Unit)? = null
@@ -118,6 +124,8 @@ class ScreenMirrorProvider(val carHandler: Handler) {
         workerHandler.post {
             display?.surface = null
             workerHandler.removeCallbacks(poll)
+            pendingFrame = null
+            inFlight.set(false)
             state.postValue(if (projection == null) MirroringState.NOT_ALLOWED else MirroringState.WAITING)
         }
     }
@@ -126,6 +134,8 @@ class ScreenMirrorProvider(val carHandler: Handler) {
         workerHandler.post {
             display?.surface = null
             workerHandler.removeCallbacks(poll)
+            pendingFrame = null
+            inFlight.set(false)
             imageReader?.close()
             imageReader = null
             display?.release()
@@ -140,10 +150,10 @@ class ScreenMirrorProvider(val carHandler: Handler) {
     private val poll = Runnable {
         prepareCapture()
         fetchImage()
-        schedulePoll()
+        schedulePoll(WATCHDOG_DELAY)
     }
 
-    private fun schedulePoll(time: Long = 1000L) {
+    private fun schedulePoll(time: Long = WATCHDOG_DELAY) {
         if (callback != null) {
             workerHandler.removeCallbacks(poll)
             workerHandler.postDelayed(poll, time)
@@ -152,7 +162,6 @@ class ScreenMirrorProvider(val carHandler: Handler) {
 
     private val imageListener = ImageReader.OnImageAvailableListener {
         fetchImage()
-        schedulePoll()
     }
 
     /**
@@ -228,12 +237,21 @@ class ScreenMirrorProvider(val carHandler: Handler) {
 
     private fun fetchImage() {
         if (callback == null) return
-        if (inFlight.get()) return      // the car is still chewing on the previous frame
+        // one frame is already compressed and waiting its turn, no point preparing a
+        // third, but the queue still has to be drained or the display stops producing
+        if (pendingFrame != null) {
+            imageReader?.acquireLatestImage()?.close()
+            return
+        }
 
         val minFrameTime = MirrorSettings.minFrameTime
         if (minFrameTime > 0) {
             val frameDelay = minFrameTime - (System.currentTimeMillis() - lastFrameTime)
             if (frameDelay > 0) {
+                // Drop the waiting frame instead of leaving it in the queue.
+                // The reader only holds two, and a full queue stops the virtual
+                // display from producing anything at all.
+                imageReader?.acquireLatestImage()?.close()
                 schedulePoll(frameDelay)
                 return
             }
@@ -271,17 +289,41 @@ class ScreenMirrorProvider(val carHandler: Handler) {
             lastChecksum = checksum
         }
 
-        inFlight.set(true)
+        if (inFlight.compareAndSet(false, true)) {
+            dispatchSend(jpegData, compressMs)
+        } else {
+            // the car is still rendering the previous frame; hand this one over
+            // the moment it finishes, so the link never waits for the compressor
+            pendingFrame = jpegData
+            pendingCompressMs = compressMs
+        }
+    }
+
+    /** Hands a prepared frame to the car thread. Only ever one at a time. */
+    private fun dispatchSend(frame: ByteArray, compressMs: Long) {
         carHandler.post {
             val sendStart = System.nanoTime()
             try {
-                callback?.invoke(jpegData)
+                callback?.invoke(frame)
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to send frame", e)
             }
-            FrameStats.recordFrame(compressMs, (System.nanoTime() - sendStart) / 1000000, jpegData.size)
+            FrameStats.recordFrame(compressMs, (System.nanoTime() - sendStart) / 1000000, frame.size)
+            workerHandler.post { onSendComplete() }
+        }
+    }
+
+    /** The car finished with a frame: send the one waiting, or capture a fresh one */
+    private fun onSendComplete() {
+        val waiting = pendingFrame
+        if (waiting != null && callback != null) {
+            pendingFrame = null
+            dispatchSend(waiting, pendingCompressMs)
+            schedulePoll(0)     // start preparing the one after it
+        } else {
+            pendingFrame = null
             inFlight.set(false)
-            workerHandler.post { schedulePoll(0) }
+            schedulePoll(0)
         }
     }
 
