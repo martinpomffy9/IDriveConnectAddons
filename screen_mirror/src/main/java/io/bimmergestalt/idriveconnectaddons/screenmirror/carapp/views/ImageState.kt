@@ -3,6 +3,7 @@ package io.bimmergestalt.idriveconnectaddons.screenmirror.carapp.views
 import io.bimmergestalt.idriveconnectaddons.screenmirror.L
 import io.bimmergestalt.idriveconnectaddons.screenmirror.MirrorGeometry
 import io.bimmergestalt.idriveconnectaddons.screenmirror.ScreenMirrorProvider
+import io.bimmergestalt.idriveconnectaddons.screenmirror.carapp.AsyncImageSender
 import io.bimmergestalt.idriveconnectkit.rhmi.*
 
 class ImageState(val state: RHMIState, val screenMirrorProvider: ScreenMirrorProvider) {
@@ -22,6 +23,9 @@ class ImageState(val state: RHMIState, val screenMirrorProvider: ScreenMirrorPro
     val imageModel = image.getModel()?.asRaImageModel()!!
     val infoList = state.componentsList.filterIsInstance<RHMIComponent.List>().first()
 
+    /** Set when the car connection can take images without blocking */
+    var asyncSender: AsyncImageSender? = null
+
     fun initWidgets() {
         state.setProperty(RHMIProperty.PropertyId.HMISTATE_TABLETYPE, 3)
         state.setProperty(RHMIProperty.PropertyId.HMISTATE_TABLELAYOUT, "1,0,7")
@@ -35,8 +39,14 @@ class ImageState(val state: RHMIState, val screenMirrorProvider: ScreenMirrorPro
 
         state.focusCallback = FocusCallback { focused ->
             if (focused) {
-                screenMirrorProvider.callback = {
-                    imageModel.value = it
+                screenMirrorProvider.callback = { data, delivered ->
+                    val sender = asyncSender
+                    if (sender != null) {
+                        sender.send(data, delivered)
+                    } else {
+                        imageModel.value = data
+                        delivered()
+                    }
 
                     // the permission is working! hide the permission prompt
                     showImage()

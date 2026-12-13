@@ -17,17 +17,23 @@
     <string name="lbl_grant">Grant</string>
 
     <string name="lbl_stats">Live measurements</string>
-    <string name="lbl_tuning_help">Every slider applies to the next frame, so the picture can be lined up while the car is running. Canvas is the virtual screen the phone mirrors into; crop trims both opposite edges before sending; detail shrinks and restretches the frame to make the JPEG smaller without changing its size.</string>
+    <string name="lbl_tuning_help">Every slider applies to the next frame, so the picture can be lined up while the car is running. Canvas is the virtual screen the phone mirrors into; crop removes an edge without moving the rest of the picture, so set it to cut off whatever lies outside the car screen; detail shrinks and restretches the frame to make the JPEG smaller without changing its size.</string>
     <string name="lbl_canvas_width">Canvas width</string>
     <string name="lbl_canvas_height">Canvas height</string>
     <string name="lbl_offset_x">Position X</string>
     <string name="lbl_offset_y">Position Y</string>
-    <string name="lbl_crop_h">Crop left and right</string>
-    <string name="lbl_crop_v">Crop top and bottom</string>
+    <string name="lbl_crop_left">Crop left</string>
+    <string name="lbl_crop_right">Crop right</string>
+    <string name="lbl_crop_top">Crop top</string>
+    <string name="lbl_crop_bottom">Crop bottom</string>
     <string name="lbl_detail">Detail</string>
     <string name="lbl_quality">JPEG quality</string>
+    <string name="lbl_adaptive">Adaptive quality: lower quality while the picture moves, one sharp frame once it holds still</string>
+    <string name="lbl_moving_quality">Quality while moving (adaptive)</string>
+    <string name="lbl_auto_fps">Auto FPS: find the fastest stable frame rate (Max FPS is ignored while on)</string>
     <string name="lbl_max_fps">Max FPS (0 = unlimited)</string>
-    <string name="btn_reset_tuning">Reset to car defaults</string>
+    <string name="lbl_in_flight">Frames in flight</string>
+    <string name="btn_reset_tuning">Reset to defaults</string>
 
     <!-- Car Strings -->
     <string name="MIRRORING_TITLE">Screen Mirroring</string>

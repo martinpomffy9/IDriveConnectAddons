@@ -4,6 +4,7 @@ import android.util.Log
 import de.bmw.idrive.BMWRemoting
 import de.bmw.idrive.BMWRemotingServer
 import de.bmw.idrive.BaseBMWRemotingClient
+import de.bmw.idrive.RemoteBMWRemotingServer
 import io.bimmergestalt.idriveconnectaddons.lib.CarCapabilities
 import io.bimmergestalt.idriveconnectaddons.screenmirror.*
 import io.bimmergestalt.idriveconnectaddons.screenmirror.MirrorSettings
@@ -45,15 +46,12 @@ class CarApp(val iDriveConnectionStatus: IDriveConnectionStatus, securityAccess:
         }
         rhmiDimensions = RHMIDimensions.create(capabilities)
         screenMirrorProvider.setSize(rhmiDimensions.visibleWidth, rhmiDimensions.visibleHeight)
-        // the car's own numbers are the starting point for the sliders
-        MirrorSettings.seedDefaults(
-            rhmiDimensions.visibleWidth, rhmiDimensions.visibleHeight,
-            -rhmiDimensions.paddingLeft, -rhmiDimensions.paddingTop
-        )
         createAmApp()
 
         carApp = createRhmiApp()
         stateImage = ImageState(carApp.states.values.first {ImageState.fits(it)}, screenMirrorProvider)
+
+        stateImage.asyncSender = createImageSender(carApp, stateImage.imageModel.id)
 
         initWidgets()
 
@@ -91,6 +89,30 @@ class CarApp(val iDriveConnectionStatus: IDriveConnectionStatus, securityAccess:
         carConnection.am_registerApp(amHandle, "io.bimmergestalt.idriveconnectaddons.screenmirror", amInfo)
     }
 
+    /**
+     * Builds a sender that hands images to the car without blocking.
+     * Returns null when the connection cannot do that, and the ordinary
+     * synchronous path is used instead.
+     */
+    private fun createImageSender(app: RHMIApplication, modelId: Int): AsyncImageSender? {
+        return try {
+            val etchApp = (app as? RHMIApplicationWrapper)?.unwrap() as? RHMIApplicationEtch
+            val remote = etchApp?.remoteServer as? RemoteBMWRemotingServer
+            if (remote == null) {
+                Log.i(TAG, "Car connection cannot send images asynchronously")
+                FrameStats.asyncSending = false
+                null
+            } else {
+                FrameStats.asyncSending = true
+                AsyncImageSender(remote, etchApp.rhmiHandle, modelId)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not set up asynchronous image sending", e)
+            FrameStats.asyncSending = false
+            null
+        }
+    }
+
     private fun createRhmiApp(): RHMIApplication {
         // create the app in the car
         val rhmiHandle = carConnection.rhmi_create(null, BMWRemoting.RHMIMetaData("io.bimmergestalt.idriveconnectaddons.screenmirror", BMWRemoting.VersionInfo(0, 1, 0), "io.bimmergestalt.idriveconnectaddons.screenmirror", "io.bimmergestalt"))
@@ -120,6 +142,7 @@ class CarApp(val iDriveConnectionStatus: IDriveConnectionStatus, securityAccess:
                 // recreate
                 carApp = createRhmiApp()
                 stateImage = ImageState(carApp.states.values.first {ImageState.fits(it)}, screenMirrorProvider)
+                stateImage.asyncSender = createImageSender(carApp, stateImage.imageModel.id)
                 initWidgets()
             }
         }

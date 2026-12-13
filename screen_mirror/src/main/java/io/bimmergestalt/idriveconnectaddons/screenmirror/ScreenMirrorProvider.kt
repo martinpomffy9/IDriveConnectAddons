@@ -3,10 +3,12 @@ package io.bimmergestalt.idriveconnectaddons.screenmirror
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.ImageFormat
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.Point
+import android.graphics.PorterDuff
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -15,10 +17,10 @@ import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Process
 import android.util.Log
 import androidx.lifecycle.MutableLiveData
 import java.io.ByteArrayOutputStream
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.CRC32
 
 enum class MirroringState {
@@ -56,12 +58,22 @@ class ScreenMirrorProvider(val carHandler: Handler) {
 
         /** How long to wait before checking on a pipeline that went quiet */
         const val WATCHDOG_DELAY = 200L
+
+        /** How long the picture must hold still before the sharp frame is sent */
+        const val SETTLE_TIME = 300L
+
+        /** Auto FPS starts at 10 FPS and stays between 25 and 2 */
+        const val AUTO_START_INTERVAL = 100.0
+        const val AUTO_MIN_INTERVAL = 40.0
+        const val AUTO_MAX_INTERVAL = 500.0
     }
 
     /** The geometry the car reported, used until the sliders say otherwise */
     private var carSize = Point(800, 480)
 
-    private val worker = HandlerThread("ScreenMirrorCapture").apply { start() }
+    // Display priority, as Android uses for drawing the UI, so capture and
+    // compression are not queued behind ordinary background work.
+    private val worker = HandlerThread("ScreenMirrorCapture", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
     private val workerHandler = Handler(worker.looper)
 
     private var imageReader: ImageReader? = null
@@ -80,17 +92,32 @@ class ScreenMirrorProvider(val carHandler: Handler) {
     private val crc = CRC32()
 
     private var lastFrameTime = 0L
+    // auto FPS state
+    private var autoInterval = AUTO_START_INTERVAL
+    private var baselineSend = 0.0
+    private var smoothSend = 0.0
+
+    // adaptive quality state
+    private var haveContentHash = false
+    private var lastContentHash = 0
+    private var lastChangeTime = 0L
+    private var sharpSentSinceChange = true
+    private var hashBuffer: IntArray? = null
+
     /** When the capture loop is next due to wake, so a later wakeup cannot delay it */
     private var nextPollAt = Long.MAX_VALUE
     private var lastChecksum = 0L
     private var activeGeometry: MirrorGeometry? = null
-    private val inFlight = AtomicBoolean(false)
+    private var inFlightCount = 0
     /** A frame that is compressed and waiting for the car to free up */
     private var pendingFrame: ByteArray? = null
     private var pendingCompressMs = 0L
 
-    /** Set while the car app is visible, ready to display images */
-    var callback: ((ByteArray) -> Unit)? = null
+    /**
+     * Set while the car app is visible, ready to display images.
+     * The second argument must be called once the car has taken the frame.
+     */
+    var callback: ((ByteArray, () -> Unit) -> Unit)? = null
 
     /** Called on the car thread when the picture's size or position changes */
     var geometryCallback: ((MirrorGeometry) -> Unit)? = null
@@ -105,15 +132,21 @@ class ScreenMirrorProvider(val carHandler: Handler) {
             .coerceIn(160, 2048)
         val canvasHeight = (if (MirrorSettings.canvasHeight > 0) MirrorSettings.canvasHeight else carSize.y)
             .coerceIn(120, 1200)
-        val cropLeft = canvasWidth * MirrorSettings.cropHorizontal / 100
-        val cropTop = canvasHeight * MirrorSettings.cropVertical / 100
-        val outputWidth = (canvasWidth - 2 * cropLeft).coerceAtLeast(16)
-        val outputHeight = (canvasHeight - 2 * cropTop).coerceAtLeast(16)
+        // never crop so much that less than 16 pixels remain
+        val cropLeft = MirrorSettings.cropLeft.coerceIn(0, canvasWidth - 16)
+        val cropRight = MirrorSettings.cropRight.coerceIn(0, canvasWidth - 16 - cropLeft)
+        val cropTop = MirrorSettings.cropTop.coerceIn(0, canvasHeight - 16)
+        val cropBottom = MirrorSettings.cropBottom.coerceIn(0, canvasHeight - 16 - cropTop)
+        val outputWidth = canvasWidth - cropLeft - cropRight
+        val outputHeight = canvasHeight - cropTop - cropBottom
         return MirrorGeometry(
             canvasWidth, canvasHeight,
             cropLeft, cropTop,
             outputWidth, outputHeight,
-            MirrorSettings.offsetX, MirrorSettings.offsetY
+            // Shift by the cropped amount, so every remaining pixel lands exactly
+            // where it was before cropping. Without this the whole picture jumped
+            // up and left, and the crop looked lopsided.
+            MirrorSettings.offsetX + cropLeft, MirrorSettings.offsetY + cropTop
         )
     }
 
@@ -130,7 +163,7 @@ class ScreenMirrorProvider(val carHandler: Handler) {
             workerHandler.removeCallbacks(poll)
             nextPollAt = Long.MAX_VALUE
             pendingFrame = null
-            inFlight.set(false)
+            inFlightCount = 0
             state.postValue(if (projection == null) MirroringState.NOT_ALLOWED else MirroringState.WAITING)
         }
     }
@@ -141,7 +174,7 @@ class ScreenMirrorProvider(val carHandler: Handler) {
             workerHandler.removeCallbacks(poll)
             nextPollAt = Long.MAX_VALUE
             pendingFrame = null
-            inFlight.set(false)
+            inFlightCount = 0
             imageReader?.close()
             imageReader = null
             display?.release()
@@ -263,7 +296,7 @@ class ScreenMirrorProvider(val carHandler: Handler) {
             return
         }
 
-        val minFrameTime = MirrorSettings.minFrameTime
+        val minFrameTime = currentMinFrameTime()
         if (minFrameTime > 0) {
             val frameDelay = minFrameTime - (System.currentTimeMillis() - lastFrameTime)
             if (frameDelay > 0) {
@@ -287,10 +320,12 @@ class ScreenMirrorProvider(val carHandler: Handler) {
         keepLatestImage()
         if (!haveCapture) return        // nothing has been drawn yet
 
+        val quality = chooseQuality(geometry) ?: return
+
         lastFrameTime = System.currentTimeMillis()
         val compressStart = System.nanoTime()
         val jpegData = try {
-            encodeFrame(geometry)
+            encodeFrame(geometry, quality)
         } catch (e: Exception) {
             Log.w(TAG, "Failed to prepare frame", e)
             null
@@ -309,7 +344,9 @@ class ScreenMirrorProvider(val carHandler: Handler) {
             lastChecksum = checksum
         }
 
-        if (inFlight.compareAndSet(false, true)) {
+        FrameStats.lastQuality = quality
+        if (inFlightCount < MirrorSettings.inFlight) {
+            inFlightCount += 1
             dispatchSend(jpegData, compressMs)
         } else {
             // the car is still rendering the previous frame; hand this one over
@@ -323,28 +360,36 @@ class ScreenMirrorProvider(val carHandler: Handler) {
     private fun dispatchSend(frame: ByteArray, compressMs: Long) {
         carHandler.post {
             val sendStart = System.nanoTime()
+            val finish = {
+                val sendMs = (System.nanoTime() - sendStart) / 1000000
+                FrameStats.recordFrame(compressMs, sendMs, frame.size)
+                workerHandler.post { onSendComplete(sendMs) }
+            }
             try {
-                callback?.invoke(frame)
+                val send = callback
+                if (send == null) {
+                    finish()
+                } else {
+                    send(frame, finish)
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to send frame", e)
+                finish()
             }
-            FrameStats.recordFrame(compressMs, (System.nanoTime() - sendStart) / 1000000, frame.size)
-            workerHandler.post { onSendComplete() }
         }
     }
 
     /** The car finished with a frame: send the one waiting, or capture a fresh one */
-    private fun onSendComplete() {
+    private fun onSendComplete(sendMs: Long) {
+        adaptPace(sendMs)
+        inFlightCount = (inFlightCount - 1).coerceAtLeast(0)
         val waiting = pendingFrame
-        if (waiting != null && callback != null) {
+        if (waiting != null && callback != null && inFlightCount < MirrorSettings.inFlight) {
             pendingFrame = null
+            inFlightCount += 1
             dispatchSend(waiting, pendingCompressMs)
-            schedulePoll(0)     // start preparing the one after it
-        } else {
-            pendingFrame = null
-            inFlight.set(false)
-            schedulePoll(0)
         }
+        schedulePoll(0)
     }
 
     /** Determine the proper Bitmap Config to match the screen format */
@@ -391,8 +436,95 @@ class ScreenMirrorProvider(val carHandler: Handler) {
         }
     }
 
+    /** Milliseconds each frame should be held, from Auto FPS or the Max FPS slider */
+    private fun currentMinFrameTime(): Long {
+        return if (MirrorSettings.autoFps) autoInterval.toLong() else MirrorSettings.minFrameTime
+    }
+
+    /**
+     * Auto FPS: steers the frame interval by how long the car takes per frame.
+     *
+     * The head unit slows down when frames arrive faster than it can finish
+     * them, so the time each frame takes is the signal. The lowest recent send
+     * time is the uncongested baseline. While the smoothed send time stays
+     * close to it, the interval shrinks by a little each frame; once it climbs
+     * clearly above, the interval grows quickly. Slow to speed up, quick to
+     * back off, so it settles just under the point where the car chokes.
+     */
+    private fun adaptPace(sendMs: Long) {
+        if (!MirrorSettings.autoFps) {
+            autoInterval = AUTO_START_INTERVAL
+            baselineSend = 0.0
+            smoothSend = 0.0
+            return
+        }
+        val sample = sendMs.toDouble().coerceAtLeast(1.0)
+        smoothSend = if (smoothSend == 0.0) sample else smoothSend * 0.7 + sample * 0.3
+        // the baseline drifts upward slowly, so a lucky fast frame is forgotten
+        baselineSend = if (baselineSend == 0.0) sample else minOf(baselineSend * 1.005, sample)
+        autoInterval = when {
+            smoothSend > baselineSend * 1.35 -> (autoInterval * 1.15).coerceAtMost(AUTO_MAX_INTERVAL)
+            smoothSend < baselineSend * 1.15 -> (autoInterval - 2.0).coerceAtLeast(AUTO_MIN_INTERVAL)
+            else -> autoInterval
+        }
+        FrameStats.autoFpsTarget = 1000.0 / autoInterval
+    }
+
+    /**
+     * Picks the JPEG quality for the next frame, or returns null when there is
+     * nothing worth sending.
+     *
+     * With adaptive quality off this is always the normal quality, exactly as
+     * before. With it on, a changing picture goes out at the lower moving
+     * quality, and once the picture has held still for [SETTLE_TIME] a single
+     * frame at full quality replaces the last blurry one.
+     */
+    private fun chooseQuality(geometry: MirrorGeometry): Int? {
+        if (!MirrorSettings.adaptiveQuality) {
+            sharpSentSinceChange = true     // forget any adaptive state
+            haveContentHash = false
+            return MirrorSettings.quality
+        }
+        val hash = contentHash(geometry)
+        val now = System.currentTimeMillis()
+        if (!haveContentHash || hash != lastContentHash) {
+            haveContentHash = true
+            lastContentHash = hash
+            lastChangeTime = now
+            sharpSentSinceChange = false
+            return MirrorSettings.movingQuality
+        }
+        if (!sharpSentSinceChange) {
+            val waited = now - lastChangeTime
+            if (waited >= SETTLE_TIME) {
+                sharpSentSinceChange = true
+                return MirrorSettings.quality
+            }
+            // still settling: come back right when the sharp frame is due
+            schedulePoll(SETTLE_TIME - waited)
+        }
+        return null     // unchanged, and the sharp version is already on screen
+    }
+
+    /**
+     * Fingerprint of everything the car will show, every pixel of the cropped
+     * area. Sampling only some pixels would be quicker, but it could miss a
+     * small change such as a distance going from 190 m to 180 m, and leave the
+     * old number on the screen.
+     */
+    private fun contentHash(geometry: MirrorGeometry): Int {
+        val capture = captureBmp ?: return 0
+        val width = geometry.outputWidth.coerceAtMost(capture.width - geometry.cropLeft)
+        val height = geometry.outputHeight.coerceAtMost(capture.height - geometry.cropTop)
+        if (width <= 0 || height <= 0) return 0
+        val size = width * height
+        val buffer = hashBuffer?.takeIf { it.size == size } ?: IntArray(size).also { hashBuffer = it }
+        capture.getPixels(buffer, 0, width, geometry.cropLeft, geometry.cropTop, width, height)
+        return java.util.Arrays.hashCode(buffer)
+    }
+
     /** Crops, scales and compresses whatever was captured last */
-    private fun encodeFrame(geometry: MirrorGeometry): ByteArray? {
+    private fun encodeFrame(geometry: MirrorGeometry, quality: Int): ByteArray? {
         val capture = captureBmp ?: return null
 
         val outputConfig = if (MirrorSettings.lowColorDepth) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
@@ -416,6 +548,12 @@ class ScreenMirrorProvider(val carHandler: Handler) {
         )
         val destination = Rect(0, 0, geometry.outputWidth, geometry.outputHeight)
 
+        // The bitmaps are reused between frames, and the letterbox bands Android
+        // adds around a rotated screen are transparent, not black. Drawn onto a
+        // reused bitmap they let the previous frame show through, and the JPEG
+        // bakes those leftovers in. Start every frame from solid black.
+        canvas.drawColor(Color.BLACK, PorterDuff.Mode.SRC)
+
         val detail = MirrorSettings.scale
         if (detail < 100) {
             // shrink, then stretch back: same dimensions, less detail, smaller JPEG
@@ -432,6 +570,7 @@ class ScreenMirrorProvider(val carHandler: Handler) {
                 smallCanvas = Canvas(small)
             }
             val shrinkCanvas: Canvas = smallCanvas ?: Canvas(small).also { smallCanvas = it }
+            shrinkCanvas.drawColor(Color.BLACK, PorterDuff.Mode.SRC)
             shrinkCanvas.drawBitmap(capture, source, Rect(0, 0, smallWidth, smallHeight), scaleFilter)
             canvas.drawBitmap(small, null, destination, scaleFilter)
         } else {
@@ -439,13 +578,15 @@ class ScreenMirrorProvider(val carHandler: Handler) {
         }
 
         jpg.reset()
-        output.compress(Bitmap.CompressFormat.JPEG, MirrorSettings.quality, jpg)
+        output.compress(Bitmap.CompressFormat.JPEG, quality, jpg)
         return jpg.toByteArray()
     }
 
     private fun releaseBitmaps() {
         captureBmp = null
         haveCapture = false
+        hashBuffer = null
+        haveContentHash = false
         outputBmp = null
         outputCanvas = null
         smallBmp = null

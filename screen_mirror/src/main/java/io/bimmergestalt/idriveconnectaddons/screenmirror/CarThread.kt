@@ -2,6 +2,7 @@ package io.bimmergestalt.idriveconnectaddons.screenmirror
 
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.util.Log
 import de.bmw.idrive.BMWRemoting
 import io.bimmergestalt.idriveconnectkit.android.IDriveConnectionObserver
@@ -24,6 +25,13 @@ class CarThread(name: String, var runnable: () -> (Unit)): Thread(name) {
     }
 
     override fun run() {
+        // Every frame is handed to the car from this thread, so run it at display
+        // priority rather than letting it wait behind ordinary background work.
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not raise the car thread priority", e)
+        }
         try {
             Looper.prepare()
             handler = Handler(Looper.myLooper()!!)

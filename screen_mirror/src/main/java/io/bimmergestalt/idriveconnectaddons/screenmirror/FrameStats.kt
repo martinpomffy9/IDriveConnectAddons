@@ -10,7 +10,16 @@ object FrameStats {
     private const val WINDOW = 20
 
     /** Bumped with every build, so the running version is never in doubt */
-    const val TUNING_VERSION = "v5"
+    const val TUNING_VERSION = "v11"
+
+    /** The frame rate Auto FPS is currently aiming for */
+    @Volatile var autoFpsTarget = 0.0
+
+    /** JPEG quality of the most recent frame, shows adaptive quality at work */
+    @Volatile var lastQuality = 0
+
+    /** Whether images go out without waiting for the car to answer */
+    var asyncSending = false
 
 
     private val compressTimes = ArrayDeque<Long>()
@@ -56,7 +65,8 @@ object FrameStats {
     fun reportGeometry(canvasWidth: Int, canvasHeight: Int, outputWidth: Int, outputHeight: Int, detail: Int) {
         val cropped = canvasWidth != outputWidth || canvasHeight != outputHeight
         val text = StringBuilder()
-        text.append("$TUNING_VERSION   canvas ${canvasWidth}x${canvasHeight}")
+        val path = if (asyncSending) "async" else "sync"
+        text.append("$TUNING_VERSION $path   canvas ${canvasWidth}x${canvasHeight}")
         if (cropped) {
             text.append("  ->  sent ${outputWidth}x${outputHeight}")
         }
@@ -84,11 +94,12 @@ object FrameStats {
         val avgCompress = compressTimes.average()
         val avgSend = sendTimes.average()
         val avgSize = frameSizes.average() / 1024.0
+        val auto = if (MirrorSettings.autoFps) String.format("   auto %.1f", autoFpsTarget) else ""
         summary.postValue(
             String.format(
-                "%.1f FPS   %.0f kB   compress %.0f ms   send %.0f ms   skipped %d",
-                fps, avgSize, avgCompress, avgSend, skipped
-            )
+                "%.1f FPS   %.0f kB   q%d   compress %.0f ms   send %.0f ms   skipped %d",
+                fps, avgSize, lastQuality, avgCompress, avgSend, skipped
+            ) + auto
         )
     }
 }

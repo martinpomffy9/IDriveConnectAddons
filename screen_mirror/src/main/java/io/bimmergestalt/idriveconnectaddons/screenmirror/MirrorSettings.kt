@@ -10,6 +10,14 @@ import android.content.SharedPreferences
  */
 object MirrorSettings {
     private const val PREFS = "mirror_settings"
+
+    // Starting positions found best on an F31 with HU_ENTRYNAV (ID4, 800x480
+    // panel) and a Galaxy S20 held in landscape: Google Maps fills the screen.
+    // Only where the sliders start; everything stays adjustable.
+    const val DEFAULT_CANVAS_WIDTH = 959
+    const val DEFAULT_CANVAS_HEIGHT = 520
+    const val DEFAULT_OFFSET_X = -209
+    const val DEFAULT_OFFSET_Y = -63
     private var prefs: SharedPreferences? = null
 
     fun init(context: Context) {
@@ -23,40 +31,45 @@ object MirrorSettings {
     private fun getBool(key: String, default: Boolean): Boolean = prefs?.getBoolean(key, default) ?: default
     private fun putBool(key: String, value: Boolean) { prefs?.edit()?.putBoolean(key, value)?.apply() }
 
-    /** True once the car's own dimensions have been stored as the starting point */
-    var configured: Boolean
-        get() = getBool("configured", false)
-        set(value) = putBool("configured", value)
-
     // --- Canvas: the virtual screen the phone mirrors into ---
     /** Width of the capture canvas, in car pixels */
     var canvasWidth: Int
-        get() = getInt("canvasWidth", 0)
+        get() = getInt("canvasWidth", DEFAULT_CANVAS_WIDTH)
         set(value) = putInt("canvasWidth", value.coerceIn(160, 2048))
     /** Height of the capture canvas, in car pixels */
     var canvasHeight: Int
-        get() = getInt("canvasHeight", 0)
+        get() = getInt("canvasHeight", DEFAULT_CANVAS_HEIGHT)
         set(value) = putInt("canvasHeight", value.coerceIn(120, 1200))
 
     // --- Position: where the image lands on the car screen ---
     /** Horizontal position of the image, negative moves it left */
     var offsetX: Int
-        get() = getInt("offsetX", 0)
+        get() = getInt("offsetX", DEFAULT_OFFSET_X)
         set(value) = putInt("offsetX", value.coerceIn(-600, 600))
     /** Vertical position of the image, negative moves it up */
     var offsetY: Int
-        get() = getInt("offsetY", 0)
+        get() = getInt("offsetY", DEFAULT_OFFSET_Y)
         set(value) = putInt("offsetY", value.coerceIn(-600, 600))
 
     // --- Crop: trim the captured canvas before sending ---
-    /** Percent trimmed from the left AND right edge, 0..40 */
-    var cropHorizontal: Int
-        get() = getInt("cropHorizontal", 0).coerceIn(0, 40)
-        set(value) = putInt("cropHorizontal", value.coerceIn(0, 40))
-    /** Percent trimmed from the top AND bottom edge, 0..40 */
-    var cropVertical: Int
-        get() = getInt("cropVertical", 0).coerceIn(0, 40)
-        set(value) = putInt("cropVertical", value.coerceIn(0, 40))
+    // Each edge separately, in canvas pixels. Cropping never moves the rest of
+    // the picture: the position is compensated, so trimmed edges simply vanish.
+    /** Pixels removed from the left edge */
+    var cropLeft: Int
+        get() = getInt("cropLeftPx", 0).coerceIn(0, 1000)
+        set(value) = putInt("cropLeftPx", value.coerceIn(0, 1000))
+    /** Pixels removed from the right edge */
+    var cropRight: Int
+        get() = getInt("cropRightPx", 0).coerceIn(0, 1000)
+        set(value) = putInt("cropRightPx", value.coerceIn(0, 1000))
+    /** Pixels removed from the top edge */
+    var cropTop: Int
+        get() = getInt("cropTopPx", 0).coerceIn(0, 600)
+        set(value) = putInt("cropTopPx", value.coerceIn(0, 600))
+    /** Pixels removed from the bottom edge */
+    var cropBottom: Int
+        get() = getInt("cropBottomPx", 0).coerceIn(0, 600)
+        set(value) = putInt("cropBottomPx", value.coerceIn(0, 600))
 
     /**
      * Detail level, 20..100 percent.
@@ -73,10 +86,41 @@ object MirrorSettings {
         get() = getInt("quality", 60).coerceIn(10, 95)
         set(value) = putInt("quality", value.coerceIn(10, 95))
 
+    /**
+     * Adaptive quality: while the picture keeps changing, frames go out at
+     * [movingQuality], which is quicker to send; once it holds still, one frame
+     * at the full [quality] replaces it. Off means every frame uses [quality].
+     */
+    var adaptiveQuality: Boolean
+        get() = getBool("adaptiveQuality", false)
+        set(value) = putBool("adaptiveQuality", value)
+
+    /** JPEG quality for frames sent while the picture is moving, 10..95 */
+    var movingQuality: Int
+        get() = getInt("movingQuality", 25).coerceIn(10, 95)
+        set(value) = putInt("movingQuality", value.coerceIn(10, 95))
+
+    /**
+     * Auto FPS: find the fastest stable frame rate by watching how long the car
+     * takes for each frame, instead of setting [maxFps] by hand. Off means
+     * [maxFps] applies as before.
+     */
+    var autoFps: Boolean
+        get() = getBool("autoFps", false)
+        set(value) = putBool("autoFps", value)
+
     /** Frames per second cap, 0 means as fast as the car allows */
     var maxFps: Int
-        get() = getInt("maxFps", 0).coerceIn(0, 60)
-        set(value) = putInt("maxFps", value.coerceIn(0, 60))
+        get() = getInt("maxFps", 0).coerceIn(0, 25)
+        set(value) = putInt("maxFps", value.coerceIn(0, 25))
+
+    /**
+     * How many frames may be on their way to the car at once.
+     * One means the old behaviour, waiting for each frame to be acknowledged.
+     */
+    var inFlight: Int
+        get() = getInt("inFlight", 2).coerceIn(1, 3)
+        set(value) = putInt("inFlight", value.coerceIn(1, 3))
 
     /** Do not resend a frame identical to the previous one */
     var skipUnchanged: Boolean
@@ -92,19 +136,9 @@ object MirrorSettings {
     val minFrameTime: Long
         get() = if (maxFps <= 0) 0L else 1000L / maxFps
 
-    /** Forget every tuning value, so the car's own geometry is used again */
+    /** Forget every tuning value and return to the defaults above */
     fun resetTuning() {
         prefs?.edit()?.clear()?.apply()
     }
 
-    /** Store the car's reported geometry as the starting point for the sliders */
-    fun seedDefaults(width: Int, height: Int, posX: Int, posY: Int) {
-        if (!configured) {
-            canvasWidth = width
-            canvasHeight = height
-            offsetX = posX
-            offsetY = posY
-            configured = true
-        }
-    }
 }

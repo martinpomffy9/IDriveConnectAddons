@@ -8,6 +8,7 @@ import android.widget.SeekBar
 import android.widget.TextView
 import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.SwitchCompat
 import io.bimmergestalt.idriveconnectaddons.screenmirror.databinding.ActivityMainBinding
 
 const val TAG = "ScreenMirroring"
@@ -49,25 +50,37 @@ class MainActivity : AppCompatActivity() {
      */
     private fun buildTuningControls(container: LinearLayout) {
         addSlider(container, getString(R.string.lbl_canvas_width), 320, 1600,
-            { if (MirrorSettings.canvasWidth > 0) MirrorSettings.canvasWidth else 800 },
+            { MirrorSettings.canvasWidth },
             { MirrorSettings.canvasWidth = it })
         addSlider(container, getString(R.string.lbl_canvas_height), 240, 900,
-            { if (MirrorSettings.canvasHeight > 0) MirrorSettings.canvasHeight else 480 },
+            { MirrorSettings.canvasHeight },
             { MirrorSettings.canvasHeight = it })
         addSlider(container, getString(R.string.lbl_offset_x), -600, 600,
             { MirrorSettings.offsetX }, { MirrorSettings.offsetX = it })
         addSlider(container, getString(R.string.lbl_offset_y), -600, 600,
             { MirrorSettings.offsetY }, { MirrorSettings.offsetY = it })
-        addSlider(container, getString(R.string.lbl_crop_h), 0, 40,
-            { MirrorSettings.cropHorizontal }, { MirrorSettings.cropHorizontal = it }, "%")
-        addSlider(container, getString(R.string.lbl_crop_v), 0, 40,
-            { MirrorSettings.cropVertical }, { MirrorSettings.cropVertical = it }, "%")
+        addSlider(container, getString(R.string.lbl_crop_left), 0, 600,
+            { MirrorSettings.cropLeft }, { MirrorSettings.cropLeft = it }, " px")
+        addSlider(container, getString(R.string.lbl_crop_right), 0, 600,
+            { MirrorSettings.cropRight }, { MirrorSettings.cropRight = it }, " px")
+        addSlider(container, getString(R.string.lbl_crop_top), 0, 400,
+            { MirrorSettings.cropTop }, { MirrorSettings.cropTop = it }, " px")
+        addSlider(container, getString(R.string.lbl_crop_bottom), 0, 400,
+            { MirrorSettings.cropBottom }, { MirrorSettings.cropBottom = it }, " px")
         addSlider(container, getString(R.string.lbl_detail), 20, 100,
             { MirrorSettings.scale }, { MirrorSettings.scale = it }, "%")
         addSlider(container, getString(R.string.lbl_quality), 10, 95,
             { MirrorSettings.quality }, { MirrorSettings.quality = it })
-        addSlider(container, getString(R.string.lbl_max_fps), 0, 30,
+        addSwitch(container, getString(R.string.lbl_adaptive),
+            { MirrorSettings.adaptiveQuality }, { MirrorSettings.adaptiveQuality = it })
+        addSlider(container, getString(R.string.lbl_moving_quality), 10, 95,
+            { MirrorSettings.movingQuality }, { MirrorSettings.movingQuality = it })
+        addSwitch(container, getString(R.string.lbl_auto_fps),
+            { MirrorSettings.autoFps }, { MirrorSettings.autoFps = it })
+        addSlider(container, getString(R.string.lbl_max_fps), 0, 25,
             { MirrorSettings.maxFps }, { MirrorSettings.maxFps = it })
+        addSlider(container, getString(R.string.lbl_in_flight), 1, 3,
+            { MirrorSettings.inFlight }, { MirrorSettings.inFlight = it })
     }
 
     private fun addSlider(container: LinearLayout, label: String, min: Int, max: Int,
@@ -115,6 +128,20 @@ class MainActivity : AppCompatActivity() {
         row.addView(header)
         row.addView(slider)
         container.addView(row)
+    }
+
+    private fun addSwitch(container: LinearLayout, label: String,
+                          getter: () -> Boolean, setter: (Boolean) -> Unit) {
+        val toggle = SwitchCompat(this).apply {
+            text = label
+            isChecked = getter()
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            setPadding(0, 16, 0, 16)
+            setOnCheckedChangeListener { _, checked -> setter(checked) }
+        }
+        container.addView(toggle)
     }
 
     private fun formatValue(value: Int, unit: String): String {
