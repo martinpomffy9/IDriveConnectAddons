@@ -10,7 +10,7 @@ object FrameStats {
     private const val WINDOW = 20
 
     /** Bumped with every build, so the running version is never in doubt */
-    const val TUNING_VERSION = "v11"
+    const val TUNING_VERSION = "v13"
 
     /** The frame rate Auto FPS is currently aiming for */
     @Volatile var autoFpsTarget = 0.0

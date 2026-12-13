@@ -14,10 +14,17 @@ object MirrorSettings {
     // Starting positions found best on an F31 with HU_ENTRYNAV (ID4, 800x480
     // panel) and a Galaxy S20 held in landscape: Google Maps fills the screen.
     // Only where the sliders start; everything stays adjustable.
-    const val DEFAULT_CANVAS_WIDTH = 959
-    const val DEFAULT_CANVAS_HEIGHT = 520
-    const val DEFAULT_OFFSET_X = -209
-    const val DEFAULT_OFFSET_Y = -63
+    const val DEFAULT_CANVAS_WIDTH = 930
+    const val DEFAULT_CANVAS_HEIGHT = 529
+    const val DEFAULT_OFFSET_X = -226
+    const val DEFAULT_OFFSET_Y = -66
+    const val DEFAULT_CROP_LEFT = 84
+    const val DEFAULT_CROP_RIGHT = 113
+    const val DEFAULT_CROP_TOP = 57
+    const val DEFAULT_CROP_BOTTOM = 63
+    const val DEFAULT_QUALITY = 30
+    const val DEFAULT_MOVING_QUALITY = 20
+    const val DEFAULT_MAX_FPS = 25
     private var prefs: SharedPreferences? = null
 
     fun init(context: Context) {
@@ -56,19 +63,19 @@ object MirrorSettings {
     // the picture: the position is compensated, so trimmed edges simply vanish.
     /** Pixels removed from the left edge */
     var cropLeft: Int
-        get() = getInt("cropLeftPx", 0).coerceIn(0, 1000)
+        get() = getInt("cropLeftPx", DEFAULT_CROP_LEFT).coerceIn(0, 1000)
         set(value) = putInt("cropLeftPx", value.coerceIn(0, 1000))
     /** Pixels removed from the right edge */
     var cropRight: Int
-        get() = getInt("cropRightPx", 0).coerceIn(0, 1000)
+        get() = getInt("cropRightPx", DEFAULT_CROP_RIGHT).coerceIn(0, 1000)
         set(value) = putInt("cropRightPx", value.coerceIn(0, 1000))
     /** Pixels removed from the top edge */
     var cropTop: Int
-        get() = getInt("cropTopPx", 0).coerceIn(0, 600)
+        get() = getInt("cropTopPx", DEFAULT_CROP_TOP).coerceIn(0, 600)
         set(value) = putInt("cropTopPx", value.coerceIn(0, 600))
     /** Pixels removed from the bottom edge */
     var cropBottom: Int
-        get() = getInt("cropBottomPx", 0).coerceIn(0, 600)
+        get() = getInt("cropBottomPx", DEFAULT_CROP_BOTTOM).coerceIn(0, 600)
         set(value) = putInt("cropBottomPx", value.coerceIn(0, 600))
 
     /**
@@ -83,7 +90,7 @@ object MirrorSettings {
 
     /** JPEG quality, 10..95 */
     var quality: Int
-        get() = getInt("quality", 60).coerceIn(10, 95)
+        get() = getInt("quality", DEFAULT_QUALITY).coerceIn(10, 95)
         set(value) = putInt("quality", value.coerceIn(10, 95))
 
     /**
@@ -97,7 +104,7 @@ object MirrorSettings {
 
     /** JPEG quality for frames sent while the picture is moving, 10..95 */
     var movingQuality: Int
-        get() = getInt("movingQuality", 25).coerceIn(10, 95)
+        get() = getInt("movingQuality", DEFAULT_MOVING_QUALITY).coerceIn(10, 95)
         set(value) = putInt("movingQuality", value.coerceIn(10, 95))
 
     /**
@@ -111,7 +118,7 @@ object MirrorSettings {
 
     /** Frames per second cap, 0 means as fast as the car allows */
     var maxFps: Int
-        get() = getInt("maxFps", 0).coerceIn(0, 25)
+        get() = getInt("maxFps", DEFAULT_MAX_FPS).coerceIn(0, 25)
         set(value) = putInt("maxFps", value.coerceIn(0, 25))
 
     /**
@@ -119,7 +126,7 @@ object MirrorSettings {
      * One means the old behaviour, waiting for each frame to be acknowledged.
      */
     var inFlight: Int
-        get() = getInt("inFlight", 2).coerceIn(1, 3)
+        get() = getInt("inFlight", 3).coerceIn(1, 3)
         set(value) = putInt("inFlight", value.coerceIn(1, 3))
 
     /** Do not resend a frame identical to the previous one */

@@ -37,6 +37,14 @@ data class MirrorGeometry(
     val positionX: Int, val positionY: Int
 )
 
+/** Everything that decides how a captured picture is compressed */
+private data class EncodeKey(
+    val geometry: MirrorGeometry,
+    val quality: Int,
+    val detail: Int,
+    val lowColorDepth: Boolean
+)
+
 /**
  * Captures the phone screen and feeds JPEG frames to the car.
  *
@@ -62,10 +70,14 @@ class ScreenMirrorProvider(val carHandler: Handler) {
         /** How long the picture must hold still before the sharp frame is sent */
         const val SETTLE_TIME = 300L
 
-        /** Auto FPS starts at 10 FPS and stays between 25 and 2 */
-        const val AUTO_START_INTERVAL = 100.0
-        const val AUTO_MIN_INTERVAL = 40.0
-        const val AUTO_MAX_INTERVAL = 500.0
+        /** Auto FPS starts at 10 FPS and stays between 2 and 25 */
+        const val AUTO_START_FPS = 10.0
+        const val AUTO_MIN_FPS = 2.0
+        const val AUTO_MAX_FPS = 25.0
+        /** How long Auto FPS measures before each adjustment */
+        const val AUTO_WINDOW = 2000L
+        /** Frames that had to wait before a window counts as wanting more */
+        const val AUTO_MIN_DEMAND = 3
     }
 
     /** The geometry the car reported, used until the sliders say otherwise */
@@ -93,9 +105,11 @@ class ScreenMirrorProvider(val carHandler: Handler) {
 
     private var lastFrameTime = 0L
     // auto FPS state
-    private var autoInterval = AUTO_START_INTERVAL
-    private var baselineSend = 0.0
-    private var smoothSend = 0.0
+    private var autoFpsTarget = AUTO_START_FPS
+    private var windowStart = 0L
+    private var windowDelivered = 0
+    /** Frames ready to go that had to wait, for the cap or for the car */
+    private var windowDemand = 0
 
     // adaptive quality state
     private var haveContentHash = false
@@ -109,9 +123,10 @@ class ScreenMirrorProvider(val carHandler: Handler) {
     private var lastChecksum = 0L
     private var activeGeometry: MirrorGeometry? = null
     private var inFlightCount = 0
-    /** A frame that is compressed and waiting for the car to free up */
-    private var pendingFrame: ByteArray? = null
-    private var pendingCompressMs = 0L
+    /** Whether a new picture arrived since the last frame was compressed */
+    private var captureChangedSinceEncode = false
+    /** Everything that decided how the last frame was compressed */
+    private var lastEncodeKey: EncodeKey? = null
 
     /**
      * Set while the car app is visible, ready to display images.
@@ -162,8 +177,8 @@ class ScreenMirrorProvider(val carHandler: Handler) {
             display?.surface = null
             workerHandler.removeCallbacks(poll)
             nextPollAt = Long.MAX_VALUE
-            pendingFrame = null
             inFlightCount = 0
+            lastEncodeKey = null
             state.postValue(if (projection == null) MirroringState.NOT_ALLOWED else MirroringState.WAITING)
         }
     }
@@ -173,8 +188,8 @@ class ScreenMirrorProvider(val carHandler: Handler) {
             display?.surface = null
             workerHandler.removeCallbacks(poll)
             nextPollAt = Long.MAX_VALUE
-            pendingFrame = null
             inFlightCount = 0
+            lastEncodeKey = null
             imageReader?.close()
             imageReader = null
             display?.release()
@@ -289,10 +304,12 @@ class ScreenMirrorProvider(val carHandler: Handler) {
 
     private fun fetchImage() {
         if (callback == null) return
-        // one frame is already compressed and waiting its turn, no point preparing a
-        // third, but the queue still has to be drained or the display stops producing
-        if (pendingFrame != null) {
-            keepLatestImage()
+        // Every slot to the car is taken. Keep the newest picture, but compress
+        // nothing yet: it is compressed the moment a slot frees, so the car always
+        // gets the freshest frame instead of one that waited, already compressed,
+        // for its turn. The queue is still drained, or the display stops producing.
+        if (inFlightCount >= MirrorSettings.inFlight) {
+            if (keepLatestImage()) windowDemand += 1
             return
         }
 
@@ -304,7 +321,7 @@ class ScreenMirrorProvider(val carHandler: Handler) {
                 // pixels. The reader only holds two images and a full queue stops
                 // the virtual display, yet simply dropping it meant the deadline
                 // arrived to an empty queue and then waited for the next redraw.
-                keepLatestImage()
+                if (keepLatestImage()) windowDemand += 1
                 schedulePoll(frameDelay)
                 return
             }
@@ -322,6 +339,16 @@ class ScreenMirrorProvider(val carHandler: Handler) {
 
         val quality = chooseQuality(geometry) ?: return
 
+        // Nothing new was captured since the last frame, and nothing about how it
+        // would be encoded has changed, so compressing it again would produce the
+        // same bytes. Skip before compressing: on a still picture this used to
+        // compress the same frame five times a second only to throw it away.
+        val encodeKey = EncodeKey(geometry, quality, MirrorSettings.scale, MirrorSettings.lowColorDepth)
+        if (!captureChangedSinceEncode && encodeKey == lastEncodeKey) {
+            FrameStats.recordSkip()
+            return
+        }
+
         lastFrameTime = System.currentTimeMillis()
         val compressStart = System.nanoTime()
         val jpegData = try {
@@ -330,6 +357,8 @@ class ScreenMirrorProvider(val carHandler: Handler) {
             Log.w(TAG, "Failed to prepare frame", e)
             null
         }
+        captureChangedSinceEncode = false
+        lastEncodeKey = encodeKey
         if (jpegData == null) return
         val compressMs = (System.nanoTime() - compressStart) / 1000000
 
@@ -345,15 +374,8 @@ class ScreenMirrorProvider(val carHandler: Handler) {
         }
 
         FrameStats.lastQuality = quality
-        if (inFlightCount < MirrorSettings.inFlight) {
-            inFlightCount += 1
-            dispatchSend(jpegData, compressMs)
-        } else {
-            // the car is still rendering the previous frame; hand this one over
-            // the moment it finishes, so the link never waits for the compressor
-            pendingFrame = jpegData
-            pendingCompressMs = compressMs
-        }
+        inFlightCount += 1
+        dispatchSend(jpegData, compressMs)
     }
 
     /** Hands a prepared frame to the car thread. Only ever one at a time. */
@@ -379,16 +401,10 @@ class ScreenMirrorProvider(val carHandler: Handler) {
         }
     }
 
-    /** The car finished with a frame: send the one waiting, or capture a fresh one */
-    private fun onSendComplete(sendMs: Long) {
-        adaptPace(sendMs)
+    /** The car took a frame: a slot is free, so compress and send the newest picture now */
+    private fun onSendComplete(@Suppress("UNUSED_PARAMETER") sendMs: Long) {
+        adaptPace()
         inFlightCount = (inFlightCount - 1).coerceAtLeast(0)
-        val waiting = pendingFrame
-        if (waiting != null && callback != null && inFlightCount < MirrorSettings.inFlight) {
-            pendingFrame = null
-            inFlightCount += 1
-            dispatchSend(waiting, pendingCompressMs)
-        }
         schedulePoll(0)
     }
 
@@ -410,8 +426,8 @@ class ScreenMirrorProvider(val carHandler: Handler) {
      * cap finally lets one through, the car gets this one rather than waiting
      * for the phone to redraw something.
      */
-    private fun keepLatestImage() {
-        val image = imageReader?.acquireLatestImage() ?: return
+    private fun keepLatestImage(): Boolean {
+        val image = imageReader?.acquireLatestImage() ?: return false
         try {
             val planes = image.planes
             val buffer = planes[0].buffer
@@ -429,8 +445,11 @@ class ScreenMirrorProvider(val carHandler: Handler) {
             }
             capture.copyPixelsFromBuffer(buffer)
             haveCapture = true
+            captureChangedSinceEncode = true
+            return true
         } catch (e: Exception) {
             Log.w(TAG, "Failed to copy the captured frame", e)
+            return false
         } finally {
             image.close()
         }
@@ -438,36 +457,50 @@ class ScreenMirrorProvider(val carHandler: Handler) {
 
     /** Milliseconds each frame should be held, from Auto FPS or the Max FPS slider */
     private fun currentMinFrameTime(): Long {
-        return if (MirrorSettings.autoFps) autoInterval.toLong() else MirrorSettings.minFrameTime
+        return if (MirrorSettings.autoFps) (1000.0 / autoFpsTarget).toLong() else MirrorSettings.minFrameTime
     }
 
     /**
-     * Auto FPS: steers the frame interval by how long the car takes per frame.
+     * Auto FPS: steers the frame rate by how many frames the car actually took.
      *
-     * The head unit slows down when frames arrive faster than it can finish
-     * them, so the time each frame takes is the signal. The lowest recent send
-     * time is the uncongested baseline. While the smoothed send time stays
-     * close to it, the interval shrinks by a little each frame; once it climbs
-     * clearly above, the interval grows quickly. Slow to speed up, quick to
-     * back off, so it settles just under the point where the car chokes.
+     * An earlier version watched the send time, which rises by design once
+     * several frames are in flight, so it kept braking down to 2 FPS. This one
+     * counts delivered frames over a two second window instead. When there was
+     * more to send than went out and the car kept up, it allows one more FPS.
+     * When the car fell behind, the cap drops to what was really delivered and
+     * never below it, so it cannot collapse. A still picture sends nothing and
+     * changes nothing.
      */
-    private fun adaptPace(sendMs: Long) {
+    private fun adaptPace() {
         if (!MirrorSettings.autoFps) {
-            autoInterval = AUTO_START_INTERVAL
-            baselineSend = 0.0
-            smoothSend = 0.0
+            autoFpsTarget = AUTO_START_FPS
+            windowStart = 0L
+            windowDelivered = 0
+            windowDemand = 0
             return
         }
-        val sample = sendMs.toDouble().coerceAtLeast(1.0)
-        smoothSend = if (smoothSend == 0.0) sample else smoothSend * 0.7 + sample * 0.3
-        // the baseline drifts upward slowly, so a lucky fast frame is forgotten
-        baselineSend = if (baselineSend == 0.0) sample else minOf(baselineSend * 1.005, sample)
-        autoInterval = when {
-            smoothSend > baselineSend * 1.35 -> (autoInterval * 1.15).coerceAtMost(AUTO_MAX_INTERVAL)
-            smoothSend < baselineSend * 1.15 -> (autoInterval - 2.0).coerceAtLeast(AUTO_MIN_INTERVAL)
-            else -> autoInterval
+        val now = System.currentTimeMillis()
+        if (windowStart == 0L) {
+            windowStart = now
+            windowDelivered = 0
+            windowDemand = 0
         }
-        FrameStats.autoFpsTarget = 1000.0 / autoInterval
+        windowDelivered += 1
+        val elapsed = now - windowStart
+        if (elapsed < AUTO_WINDOW) return
+
+        val delivered = windowDelivered * 1000.0 / elapsed
+        if (windowDemand >= AUTO_MIN_DEMAND) {
+            autoFpsTarget = if (delivered >= autoFpsTarget * 0.9) {
+                (autoFpsTarget + 1.0).coerceAtMost(AUTO_MAX_FPS)        // keeping up: try more
+            } else {
+                delivered.coerceIn(AUTO_MIN_FPS, AUTO_MAX_FPS)          // falling behind: settle here
+            }
+        }
+        FrameStats.autoFpsTarget = autoFpsTarget
+        windowStart = now
+        windowDelivered = 0
+        windowDemand = 0
     }
 
     /**
